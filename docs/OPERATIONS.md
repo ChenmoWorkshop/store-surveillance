@@ -12,7 +12,7 @@
 | `MONITOR_ACCESS_USERNAME` | 云端必填 | `monitor` | 不含冒号的可打印 ASCII |
 | `MONITOR_ACCESS_PASSWORD` | 云端必填 | 空 | ≥ 8 位可打印 ASCII，不合规拒绝启动 |
 | `MONITOR_DB` | 建议 | `data/monitor.db` | 数据库路径。镜像内默认 `/var/lib/monitor/monitor.db` |
-| `MONITOR_XIANYU_PROXY` | 可选 | 空 | 闲鱼出口代理，`http://user:pass@host:port` |
+| `MONITOR_XIANYU_PROXY` | 可选 | 空 | 闲鱼店铺浏览器通道和旧版诊断工具的出口代理，`http://user:pass@host:port` |
 | `MONITOR_BROWSER_CHANNEL` | 可选 | win 下 `msedge`，容器内 `chromium` | Playwright 浏览器通道 |
 | `MONITOR_XIANYU_ENDPOINT` | 可选 | 空 | 自定义闲鱼数据源，配置后覆盖内置通道 |
 | `MONITOR_XIAOHONGSHU_ENDPOINT` | 可选 | 空 | 同上，小红书 |

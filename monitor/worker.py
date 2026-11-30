@@ -12,6 +12,7 @@ from urllib.request import Request, build_opener
 from .models import Reading
 from .platforms import NoRedirect, observe, target_configured
 from .storage import CST, database, now, record, stamp
+from .xianyu_product import XianyuSamplingPaused
 
 logger = logging.getLogger(__name__)
 WINDOW = timedelta(minutes=45)
@@ -72,6 +73,9 @@ def run_job(job):
         return
     try:
         reading = Reading.model_validate(observe(job))
+    except XianyuSamplingPaused as error:
+        failure(job, str(error), terminal=True)
+        return
     except RuntimeError as error:
         failure(job, str(error))
         return
@@ -93,11 +97,11 @@ def run_job(job):
             record(db, job, reading, instant, "scheduled", slot)
 
 
-def failure(job, message):
+def failure(job, message, *, terminal=False):
     attempts = job["attempts"] + 1
     restricted = "访问受限" in message
     retry_at = now() + timedelta(seconds=180 if restricted else 25 * 2**attempts)
-    terminal = attempts >= 3 or retry_at - datetime.fromisoformat(job["slot"]) >= WINDOW
+    terminal = terminal or attempts >= 3 or retry_at - datetime.fromisoformat(job["slot"]) >= WINDOW
     with database() as db:
         db.execute(
             """UPDATE jobs SET state=?, attempts=?, next_at=?, error=?

@@ -1,73 +1,46 @@
-"""Read the public metrics of a Xianyu listing through the H5 detail interface.
-
-The mobile detail page renders without an account, and the JSON it requests
-(`mtop.taobao.idle.awesome.detail`) is reachable over plain HTTPS. The mtop
-gateway hands out an anonymous token on the first call and requires it in the
-`_m_h5_tk` cookie on the second, so one read costs two requests.
-"""
+"""Read Xianyu listing metrics from requests initiated by its public page."""
 
 import hashlib
-import http.cookiejar
 import json
 import os
 import re
+import sqlite3
+import subprocess
 import time
 import urllib.parse
-import urllib.request
+from contextlib import closing, contextmanager
 from decimal import Decimal, InvalidOperation
+from functools import partial
+from pathlib import Path
+from threading import Lock
 
 from .models import listing_state_from_text
 
 DETAIL_API = "mtop.taobao.idle.awesome.detail"
+PUBLIC_DETAIL_PATHS = {
+    f"/h5/{DETAIL_API}/1.0/",
+    "/h5/mtop.taobao.idle.pc.detail/1.0/",
+}
 APP_KEY = "12574478"
 # 电脑版网页用的 appKey，店铺接口在机房网络下可以正常调用，商品详情也先走它。
 PC_APP_KEY = "34839810"
 ITEM_ID = re.compile(r"[0-9]{5,24}")
-USER_AGENT = (
-    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
-    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
-)
+LOCAL_PROFILE = Path(__file__).resolve().parents[1] / "data" / "xianyu-browser"
+MIN_SAMPLE_INTERVAL = 60
+_profile_lock = Lock()
 
 
-class TokenMissing(RuntimeError):
-    """The gateway answered without a usable anonymous token."""
+class XianyuSamplingPaused(RuntimeError):
+    """The account needs attention before additional automatic requests."""
 
 
 def supported(platform, kind):
     return platform == "xianyu" and kind == "product"
 
 
-class Session:
-    def __init__(self, timeout=8):
-        self.timeout = timeout
-        self.jar = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
-
-    def token(self):
-        for cookie in self.jar:
-            if cookie.name == "_m_h5_tk":
-                return cookie.value.split("_")[0]
-        return ""
-
-    def call(self, data):
-        body = json.dumps(data, separators=(",", ":"))
-        url = detail_url(self.token(), body)
-        request = urllib.request.Request(
-            url, data=("data=" + urllib.parse.quote(body)).encode(),
-            headers={
-                "User-Agent": USER_AGENT,
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Referer": "https://h5.m.goofish.com/",
-                "Origin": "https://h5.m.goofish.com",
-            },
-        )
-        with self.opener.open(request, timeout=self.timeout) as response:
-            return json.loads(response.read(2_000_001))
-
-
 def _ret(payload):
     ret = payload.get("ret")
-    return ret[0] if isinstance(ret, list) and ret else str(ret or "")
+    return str(ret[0]) if isinstance(ret, list) and ret else str(ret or "")
 
 
 def _reported_unavailable(reply):
@@ -89,9 +62,7 @@ def detail_url(token, body, app_key=APP_KEY):
 
 def parse_detail(payload, item_id):
     ret = _ret(payload)
-    # 网关异常的状态文案顺序不固定（RGV587 / FAIL_SYS_USER_VALIDATE / SESSION_EXPIRED 等），
-    # 这里只认明确的成功，其余统一交给浏览器通道重试。
-    if "SUCCESS" not in ret:
+    if ret.partition("::")[0] != "SUCCESS":
         state = _reported_unavailable(ret)
         if state:
             return {"listing_state": state}
@@ -107,7 +78,10 @@ def parse_detail(payload, item_id):
 
     metrics = {}
     want = item.get("wantCnt")
-    if isinstance(want, int) and not isinstance(want, bool) and 0 <= want <= 10**12:
+    if isinstance(want, str) and re.fullmatch(r"[0-9]{1,13}", want.strip()):
+        want = int(want)
+    if (type(want) is int and 0 <= want <= 10**12
+            and item.get("wantCntUnit") in (None, "", "人", "人想要")):
         metrics["want_count"] = want
 
     price = _price_fen(item)
@@ -178,73 +152,208 @@ def _cover_url(item):
     return ""
 
 
-def read_browser_product(target):
-    """Open the mobile detail page and read the same interface from the browser.
-
-    Datacenter IPs are often answered with ``RGV587_ERROR`` by the mtop gateway;
-    a real browser context carries the fingerprint cookies (``isg``/``bx-ua``/
-    ``tfstk``) that the plain HTTPS path cannot produce.
-    """
-    item_id = target["external_id"]
+@contextmanager
+def public_product_reader(*, allow_login=False):
     try:
-        from playwright.sync_api import Error, TimeoutError, sync_playwright
+        from playwright.sync_api import Error, sync_playwright
     except ImportError as error:
         raise RuntimeError("闲鱼公开商品读取组件尚未安装") from error
-    from . import xy_browser
 
-    url = f"https://h5.m.goofish.com/item?id={item_id}"
-    found = []
+    local = os.getenv("MONITOR_CLOUD") != "1"
+    if allow_login and not local:
+        raise RuntimeError("请在本机使用浏览器登录")
+
+    channel = os.getenv("MONITOR_BROWSER_CHANNEL") or ("msedge" if os.name == "nt" else "chromium")
+    with sync_playwright() as engine:
+        if local and (allow_login or LOCAL_PROFILE.is_dir()):
+            with _profile_lock:
+                context = _local_browser_context(engine.chromium, channel, allow_login)
+                yield partial(_read_local_page, context, allow_login=allow_login)
+            return
+
+        try:
+            browser = engine.chromium.launch(channel=channel, timeout=12000)
+        except Error as error:
+            raise RuntimeError("闲鱼采集浏览器无法启动，请检查 Playwright 浏览器安装") from error
+        try:
+            context = browser.new_context(locale="zh-CN")
+            yield partial(_read_public_page, context)
+        finally:
+            browser.close()
+
+
+def _local_browser_context(chromium, channel, allow_login):
+    from playwright.sync_api import Error
+
+    port_file = LOCAL_PROFILE / "DevToolsActivePort"
+
+    def endpoint():
+        try:
+            port, path = port_file.read_text(encoding="ascii").splitlines()
+        except (OSError, ValueError):
+            return None
+        if not port.isdecimal() or not 0 < int(port) < 65536:
+            return None
+        if not re.fullmatch(r"/devtools/browser/[0-9a-f-]{36}", path):
+            return None
+        return f"ws://127.0.0.1:{port}{path}"
+
+    previous = endpoint()
+    if previous:
+        try:
+            return chromium.connect_over_cdp(previous, timeout=2500).contexts[0]
+        except Error:
+            pass
+    if not allow_login:
+        raise RuntimeError("闲鱼专用浏览器尚未运行，请先用 --login 打开并完成登录")
+
+    executable = Path(chromium.executable_path)
+    if os.name == "nt" and channel == "msedge":
+        executable = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / (
+            "Microsoft/Edge/Application/msedge.exe"
+        )
+    if not executable.is_file():
+        raise RuntimeError("找不到闲鱼专用浏览器，请安装 Edge 或 Playwright Chromium")
+
+    LOCAL_PROFILE.mkdir(parents=True, exist_ok=True)
+    options = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP} \
+        if os.name == "nt" else {"start_new_session": True}
+    try:
+        subprocess.Popen(
+            [str(executable), f"--user-data-dir={LOCAL_PROFILE}", "--remote-debugging-address=127.0.0.1",
+             "--remote-debugging-port=0", "--no-first-run", "--disable-background-mode", "about:blank"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **options,
+        )
+    except OSError as error:
+        raise RuntimeError("无法启动闲鱼专用浏览器") from error
+
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        address = endpoint()
+        if address and address != previous:
+            try:
+                return chromium.connect_over_cdp(address, timeout=2500).contexts[0]
+            except Error:
+                pass
+        time.sleep(0.25)
+    raise RuntimeError("闲鱼专用浏览器未就绪，请关闭旧的专用窗口后重新使用 --login")
+
+
+@contextmanager
+def _local_sampling_state():
+    with closing(sqlite3.connect(LOCAL_PROFILE.parent / "xianyu-sampling.sqlite3", timeout=5)) as db:
+        with db:
+            db.execute("""CREATE TABLE IF NOT EXISTS local_sampling (
+                id INTEGER PRIMARY KEY CHECK (id=1), last_started REAL NOT NULL, pause_reason TEXT
+            )""")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("INSERT OR IGNORE INTO local_sampling VALUES (1,0,NULL)")
+            yield db
+
+
+def _wait_for_local_sample(allow_login):
+    while True:
+        with _local_sampling_state() as db:
+            last_started, pause_reason = db.execute(
+                "SELECT last_started,pause_reason FROM local_sampling WHERE id=1"
+            ).fetchone()
+            if pause_reason and not allow_login:
+                raise XianyuSamplingPaused(pause_reason + "。请在本机检查后用 --login 恢复")
+            now = time.time()
+            delay = last_started + MIN_SAMPLE_INTERVAL - now
+            if delay <= 0:
+                db.execute("UPDATE local_sampling SET last_started=? WHERE id=1", (now,))
+                return
+        time.sleep(delay)
+
+
+def _read_local_page(context, item_id, *, allow_login):
+    _wait_for_local_sample(allow_login)
+    try:
+        reading = _read_public_page(context, item_id, allow_login=allow_login)
+    except XianyuSamplingPaused as error:
+        with _local_sampling_state() as db:
+            db.execute("UPDATE local_sampling SET pause_reason=? WHERE id=1", (str(error),))
+        raise
+    if allow_login:
+        with _local_sampling_state() as db:
+            db.execute("UPDATE local_sampling SET pause_reason=NULL WHERE id=1")
+    return reading
+
+
+def _read_public_page(context, item_id, *, allow_login=False):
+    from playwright.sync_api import Error, TimeoutError
+
+    if not isinstance(item_id, str) or not ITEM_ID.fullmatch(item_id):
+        raise RuntimeError("闲鱼商品编号无效")
+
+    url = f"https://www.goofish.com/item?id={item_id}"
+    reading = None
+    failure = "闲鱼公开商品页未返回可核对的想要数"
+    account_paused = False
 
     def capture(response):
-        if "awesome.detail" not in response.url:
-            return
+        nonlocal reading, failure, account_paused
+        parts = urllib.parse.urlsplit(response.url)
+        if (parts.scheme != "https" or parts.hostname != "h5api.m.goofish.com"
+                or parts.path not in PUBLIC_DETAIL_PATHS):
+            return False
         try:
             payload = response.json()
-        except Exception:
-            return
-        if isinstance(payload, dict):
+            if not isinstance(payload, dict):
+                return False
             reply = _ret(payload)
-            if not found and ("SUCCESS" in reply or _reported_unavailable(reply)):
-                found.append(payload)
+            code = reply.partition("::")[0]
+            if "TOKEN_EMPTY" in reply:
+                return False
+            if code == "FAIL_SYS_SESSION_EXPIRED":
+                failure = "闲鱼需要有效登录"
+                account_paused = True
+                return not allow_login
+            if ("RGV587" in code or "USER_VALIDATE" in code
+                    or "TRAFFIC_LIMIT" in code or "TOO_MANY_REQUEST" in code):
+                failure = "闲鱼商品详情触发访问校验或限流"
+                account_paused = True
+                return True
+            if code != "SUCCESS":
+                failure = f"闲鱼公开商品详情请求失败：{reply[:100] or '无返回状态'}"
+                return False
+            result = parse_detail(payload, item_id)
+        except (Error, RuntimeError, ValueError) as error:
+            failure = str(error)[:160] or failure
+            return False
+        if "want_count" in result or result.get("listing_state") in {
+            "sold", "delisted", "removed_violation", "unavailable"
+        }:
+            result["observed_at_ms"] = time.time_ns() // 1_000_000
+            reading = result
+            return True
+        return False
 
     try:
-        with sync_playwright() as engine:
-            browser = xy_browser.launch(engine)
-            try:
-                context = xy_browser.new_context(browser, mobile=True)
-                page = context.new_page()
-                page.on("response", capture)
-                # 先过一遍首页，让 JS 把 isg / tfstk 这些指纹 cookie 算出来；
-                # 机房里直接访问详情页时，网关常因缺少指纹直接返回风控页。
-                try:
-                    page.goto("https://h5.m.goofish.com/", wait_until="domcontentloaded", timeout=12000)
-                    page.wait_for_timeout(700)
-                except (TimeoutError, Error):
-                    pass
-                page.goto(url, wait_until="domcontentloaded", timeout=18000)
-                for _ in range(14):
-                    if found:
-                        break
-                    page.wait_for_timeout(500)
-                if found:
-                    return parse_detail(found[0], item_id)
-                # 页面没触发详情请求（风控页 / 脚本未执行）时，用页面算好的 cookie 指纹自己发一次。
-                # 先试电脑版的 appKey（店铺接口用的就是它，机房下更宽松），再回落到 H5 版。
-                statuses = {}
-                for app_key in (PC_APP_KEY, APP_KEY):
-                    payload = _context_call(context, item_id, app_key)
-                    if isinstance(payload, dict):
-                        return parse_detail(payload, item_id)
-                    statuses[app_key] = payload
-                raise RuntimeError(_risk_message(statuses))
-            finally:
-                browser.close()
-    except TimeoutError as error:
-        raise RuntimeError("闲鱼公开商品页加载超时，未取得本次读数") from error
+        page = context.new_page()
+        try:
+            with page.expect_response(capture, timeout=180000 if allow_login else 16000):
+                opened = page.goto(url, wait_until="domcontentloaded", timeout=12000)
+                if opened and opened.status in (401, 403, 429):
+                    raise XianyuSamplingPaused(f"闲鱼公开商品页访问受限（HTTP {opened.status}）")
+            if reading is None:
+                if account_paused:
+                    raise XianyuSamplingPaused(failure)
+                raise RuntimeError(failure)
+            return reading
+        except TimeoutError as error:
+            if page.get_by_text("非法访问", exact=True).first.is_visible():
+                failure = "闲鱼公开商品页访问受限（页面提示「非法访问」）"
+                account_paused = True
+            if account_paused:
+                raise XianyuSamplingPaused(failure) from error
+            raise RuntimeError(failure) from error
+        finally:
+            page.close()
     except Error as error:
-        raise RuntimeError(f"闲鱼公开商品页读取失败：{str(error)[:80]}") from error
-    except ValueError as error:
-        raise RuntimeError(f"闲鱼公开商品返回的数据不可用：{str(error)[:80]}") from error
+        reason = str(error).splitlines()[0] if str(error) else "无浏览器错误详情"
+        raise RuntimeError(f"闲鱼公开商品页加载失败：{reason[:160]}") from error
 
 
 def _context_call(context, item_id, app_key):
@@ -278,28 +387,6 @@ def _context_call(context, item_id, app_key):
     return last or "无返回状态"
 
 
-def _risk_message(statuses):
-    blob = " ".join(statuses.values())
-    if "RGV587" in blob or "USER_VALIDATE" in blob or "punish" in blob:
-        return "闲鱼在机房网络被风控拦截（RGV587）；如需云端采集，请为服务配置 MONITOR_XIANYU_PROXY 出口代理"
-    detail = "；".join(f"{key}: {value[:60]}" for key, value in statuses.items())
-    return f"闲鱼详情接口要求登录或风控校验：{detail}"
-
-
 def read_product(target):
-    item_id = target["external_id"]
-    if not ITEM_ID.fullmatch(item_id):
-        raise RuntimeError("闲鱼商品编号无效")
-    session = Session()
-    payload = None
-    try:
-        payload = session.call({"itemId": item_id})
-        if "TOKEN_EMPTY" in _ret(payload):
-            payload = session.call({"itemId": item_id})
-        return parse_detail(payload, item_id)
-    except ValueError as error:
-        status = _ret(payload)[:80] if isinstance(payload, dict) else ""
-        raise RuntimeError(f"闲鱼详情读取失败：{status or '无返回状态'}") from error
-    except RuntimeError:
-        # 风控拦截（RGV587）、需要登录态或页面结构变化时，改用浏览器上下文再试一次。
-        return read_browser_product(target)
+    with public_product_reader() as read:
+        return read(target["external_id"])

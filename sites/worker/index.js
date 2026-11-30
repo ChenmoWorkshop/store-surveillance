@@ -21,10 +21,13 @@ async function get(db,table,id) {
   const row=await db.prepare("SELECT data FROM monitor_rows WHERE table_name=? AND id=?").bind(table,String(id)).first();
   return row ? JSON.parse(row.data) : null;
 }
-function put(db,table,row) {
+function put(db,table,row,task=null) {
   const id=row.id ?? row.snapshot_id ?? row.target_id;
-  return db.prepare("INSERT INTO monitor_rows(table_name,id,target_id,data) VALUES (?,?,?,?) ON CONFLICT(table_name,id) DO UPDATE SET data=excluded.data")
-    .bind(table,String(id),row.target_id ?? (table==="targets" ? row.id : null),JSON.stringify(row));
+  const guard=task?" AND EXISTS (SELECT 1 FROM xianyu_tasks WHERE id=? AND lease=? AND lease_until=? AND state='saving')":"";
+  return db.prepare("INSERT INTO monitor_rows(table_name,id,target_id,data) SELECT ?,?,?,? WHERE 1"+guard+
+    " ON CONFLICT(table_name,id) DO UPDATE SET data=excluded.data")
+    .bind(table,String(id),row.target_id ?? (table==="targets" ? row.id : null),JSON.stringify(row),
+      ...(task?[task.id,task.lease,task.lease_until]:[]));
 }
 async function nextId(db, table) {
   const r=await db.prepare("SELECT max(CAST(id as INTEGER)) AS maxid FROM monitor_rows WHERE table_name=?").bind(table).first();
@@ -37,7 +40,7 @@ async function target(db,id) {
 }
 const parseItems=(c)=>typeof c.items==="string"?JSON.parse(c.items):(c.items || []);
 const metric=(t,s)=>t.kind==="shop"?s.shop_active_count:t.platform==="xianyu"?s.want_count:s.exact_sales;
-const platformReady=(p,k)=>p==="xiaohongshu";
+const platformReady=(p,k,xianyuReady)=>p==="xiaohongshu"||(p==="xianyu"&&k==="product"&&xianyuReady);
 const countMetric=(t)=>t.kind==="shop"?t.shop_active_count:t.platform==="xianyu"?t.want_count:
   (t.exact_sales ?? (Number((t.raw_sales||"").match(/[\d.]+/)?.[0])*(t.raw_sales?.includes("万")?10000:1) || null));
 function observations(snaps) {
@@ -51,10 +54,10 @@ async function catalogs(db,id,snaps=null) {
   return history.map(c=>({...c,items:parseItems(c),observed_at:indexed.get(c.snapshot_id)?.observed_at,source:indexed.get(c.snapshot_id)?.source}))
     .sort((a,b)=>b.snapshot_id-a.snapshot_id);
 }
-function summarize(t, data, latest, jobs, preview) {
+function summarize(t, data, latest, jobs, preview, xianyuReady) {
   const read=(field)=>data.find(s=>s[field]!=null)?.[field]??null;
   const marked=data.find(s=>["refresh","scheduled"].includes(s.source)&&date(s.observed_at)===date(Date.now())&&s.daily_delta!=null);
-  return {...t,...observations(data),configured:platformReady(t.platform,t.kind),observed_at:data[0]?.observed_at,
+  return {...t,...observations(data),configured:platformReady(t.platform,t.kind,xianyuReady),observed_at:data[0]?.observed_at,
     raw_sales:read("raw_sales")??preview?.raw_sales??null,exact_sales:read("exact_sales")??preview?.exact_sales??null,
     want_count:read("want_count")??preview?.want_count??null,price_fen:read("price_fen")??preview?.price_fen??null,
     price_label:read("price_label"),listing_state:read("listing_state"),shop_active_count:latest?.active_count??null,
@@ -71,7 +74,7 @@ async function scope(db) {
   const previewMap=new Map(imports.map(r=>[r.target_id,JSON.parse(r.metrics)]));
   return {targets:targets.filter(t=>!t.deleted_at),samples,catalogMap,jobMap,previewMap};
 }
-async function listTargets(db,params) {
+async function listTargets(db,params,xianyuReady) {
   const {targets,samples,catalogMap,jobMap,previewMap}=await scope(db);
   const platform=params.get("platform"),kind=params.get("kind"),sort=params.get("sort")??"";
   const words=(params.get("q")??"").toLowerCase().split(/\s+/).filter(Boolean);
@@ -80,7 +83,7 @@ async function listTargets(db,params) {
   const key=(p,k,id)=>p+":"+k+":"+id;
   const lastCatalog=(id)=>catalogMap.get(id)?.reduce((a,b)=>a.snapshot_id>b.snapshot_id?a:b);
   const summary=(t)=>summarize(t,(samples.get(t.id)||[]).sort(cmpTime),lastCatalog(t.id),
-    (jobMap.get(t.id)||[]).sort((a,b)=>b.id-a.id),previewMap.get(t.id));
+    (jobMap.get(t.id)||[]).sort((a,b)=>b.id-a.id),previewMap.get(t.id),xianyuReady);
   for(const t of targets) {
     if ((!platform||t.platform===platform)&&(!kind||t.kind===kind)&&
         (!t.shop_only||words.length)&&match(t.title,t.official_title,t.external_id,t.kind==="shop"?t.shop_name:"")) {
@@ -307,12 +310,11 @@ async function readCurrent(t) {
   if(t.platform==="xianyu")fail("闲鱼自动采样尚未接入，现有历史和手工录入可用",409);
   return t.kind==="shop"?xhsShop(t):xhsProduct(t);
 }
-async function record(db,t,reading,source,slot) {
+async function record(db,t,reading,source,slot,completion=[],observed_at=stamp(),task=null) {
   const history=(await rows(db,"snapshots",t.id)).sort(cmpTime);
-  const observed_at=stamp();
   const value=t.kind==="shop"?reading.shop_catalog?.active_count:t.platform==="xianyu"?reading.want_count:reading.exact_sales;
   const oldCatalogs=t.kind==="shop"?await catalogs(db,t.id,history):[];
-  const candidates=history.filter(s=>["scheduled","refresh"].includes(s.source)&&s.observed_at>=t.active_since)
+  const candidates=history.filter(s=>["scheduled","refresh"].includes(s.source)&&s.observed_at>=t.active_since&&s.observed_at<=observed_at)
     .map(s=>({...s,value:t.kind==="shop"?oldCatalogs.find(c=>c.snapshot_id===s.id)?.active_count:metric(t,s)}))
     .filter(s=>s.value!=null);
   const previous=candidates[0], before=slot?candidates.find(s=>s.source==="scheduled"&&s.slot<slot):previous;
@@ -328,10 +330,11 @@ async function record(db,t,reading,source,slot) {
     exact_sales:reading.exact_sales??null,price_fen:reading.price_fen??null,want_count:reading.want_count??null,
     price_label:reading.price_label??null,listing_state:reading.listing_state??null,
     hourly_delta,daily_delta,daily_baseline_at:daily_delta==null?null:daily_delta===0?(dayBase&&date(dayBase)===date(observed_at)&&!reset?dayBase:observed_at):dayBase,
-    quality:reset?"counter_reset":reading.exact_sales!=null?"exact":reading.raw_sales?"display_only":"unavailable"};
+    quality:reset?"counter_reset":reading.exact_sales!=null||reading.want_count!=null?"exact":reading.raw_sales?"display_only":"unavailable"};
   for(const key of ["official_title","shop_name","listed_at","follower_count","cover_url"])
     if(reading[key]!=null)t[key]=reading[key];
-  const commands=[put(db,"snapshots",s),put(db,"targets",t)];
+  const commands=[put(db,"snapshots",s,task),...completion];
+  if(!completion.length)commands.push(put(db,"targets",t));
   if(reading.shop_catalog)commands.push(put(db,"shop_catalogs",{snapshot_id:id,target_id:t.id,...reading.shop_catalog,
     items:JSON.stringify(reading.shop_catalog.items)}));
   if(slot&&source==="scheduled"&&t.platform==="xiaohongshu"&&t.kind==="product"&&before&&
@@ -456,6 +459,7 @@ async function handle(req,env){
   }
   const db=env.DB;
   if(!db)fail("数据库尚不可用",503);
+  const xianyuReady=collectorConfigured(env);
   if(path==="/mcp"&&method==="POST")return mcp(db,await req.json());
   if(path==="/healthz")return json({ok:true});
   if(path==="/api/v1/admin/counts"&&method==="GET")return json(await counts(db));
@@ -466,9 +470,9 @@ async function handle(req,env){
   }
   if(path==="/api/v1/admin/restore-batch"&&method==="POST")return json(await migrate(db,await req.json()));
   if(path==="/api/v1/admin/sample-batch"&&method==="POST")return json(await sampleBatch(db,6));
-  if(path==="/api/v1/health")return json({sources:{xiaohongshu:true,xianyu:false},
-    source_kinds:{xiaohongshu:["shop","product"],xianyu:[]},public_shop:"xiaohongshu"});
-  if(path==="/api/v1/targets"&&method==="GET")return json(await listTargets(db,u.searchParams));
+  if(path==="/api/v1/health")return json({sources:{xiaohongshu:true,xianyu:xianyuReady},
+    source_kinds:{xiaohongshu:["shop","product"],xianyu:xianyuReady?["product"]:[]},public_shop:"xiaohongshu"});
+  if(path==="/api/v1/targets"&&method==="GET")return json(await listTargets(db,u.searchParams,xianyuReady));
   if(path==="/api/v1/targets/batch"&&method==="POST")return json(await addLinks(db,await req.json()));
   if(path==="/api/v1/rules"){
     if(method==="GET")return json(await getRules(db));
@@ -504,6 +508,12 @@ async function handle(req,env){
     await put(db,"targets",t).run();return json({deleted:true});
   }
   if(method==="GET"){
+    if(action==="refresh-status"){
+      const task=await db.prepare("SELECT state,error FROM xianyu_tasks WHERE id=? AND target_id=? AND slot IS NULL")
+        .bind(Number(u.searchParams.get("task_id")),t.id).first();
+      if(!task)fail("找不到这次采样请求",404);
+      return json(task);
+    }
     if(action==="series")return json(await series(db,t,Math.max(1,Math.min(1000,Number(u.searchParams.get("limit"))||100))));
     if(action==="products")return json(await shopProducts(db,t,u.searchParams));
     if(action==="catalog.csv"){
@@ -518,7 +528,10 @@ async function handle(req,env){
     }
   }
   if(method==="POST"){
-    if(action==="refresh")return json({id:await record(db,t,await readCurrent(t),"refresh")});
+    if(action==="refresh"){
+      if(xianyuReady&&xianyuProduct(t))return queueXianyuRefresh(db,t);
+      return json({id:await record(db,t,await readCurrent(t),"refresh")});
+    }
     if(action==="products/monitoring")return json(await changeMonitoring(db,t,await req.json()));
     if(action==="review-sampling"){
       t.reviewed_sampling_slot=(await req.json()).slot;
@@ -544,7 +557,10 @@ async function handle(req,env){
 }
 export default {
   async fetch(req,env){
-    try{return (await authGate(req,env)) ?? await handle(req,env);}
+    try{
+      if(new URL(req.url).pathname==="/api/v1/collector/xianyu")return await xianyuCollector(req,env);
+      return (await authGate(req,env)) ?? await handle(req,env);
+    }
     catch(error){
       if(!error.status) console.error(String(error.message));
       return json({detail:error.status?error.message:"暂时无法完成请求"},error.status||500);

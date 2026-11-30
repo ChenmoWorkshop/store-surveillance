@@ -1190,8 +1190,22 @@ byId("toggle-target").addEventListener("click", (event) => {
   detailAction(event.currentTarget, (id) => request("/targets/" + id, "PATCH", {enabled: enable}),
     enable ? "监控已恢复" : "监控已暂停");
 });
+async function refreshTarget(id) {
+  const path = "/targets/" + id;
+  const result = await request(path + "/refresh", "POST");
+  if (!result.task_id) return;
+  byId("detail-message").textContent = "正在等待本机采集器返回读数…";
+  for (let attempt = 0; attempt < 30; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 2000));
+    const task = await request(path + "/refresh-status?task_id=" + result.task_id);
+    if (task.state === "success") return;
+    if (task.state === "failed") throw new Error(task.error || "本机采样失败");
+  }
+  throw new Error("采样请求已发送，本机尚未返回读数。请确认采集器和专用浏览器正在运行。");
+}
+
 byId("refresh-target").addEventListener("click", (event) => {
-  detailAction(event.currentTarget, (id) => request("/targets/" + id + "/refresh", "POST"), "采样已保存");
+  detailAction(event.currentTarget, refreshTarget, "采样已保存");
 });
 byId("source-link").addEventListener("click", (event) => {
   if (current) markSamplingReviewed(current.id, event.currentTarget.dataset.reviewSlot);

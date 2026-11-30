@@ -242,24 +242,9 @@ def metric_column(target):
 
 `PAGE_SIZE = 20`。沿用卖家主页的商品分组和上一页返回的分页参数读取后续页，按商品 ID 去重。确认收齐需要到达末页，且商品数与卖家主页的在售数一致。
 
-### 7.4 闲鱼商品（`xianyu_product.py`）— 机房 IP 被风控
+### 7.4 闲鱼商品（`xianyu_product.py`）
 
-mtop 签名规则：
-
-```
-sign = md5(token + "&" + t + "&" + appKey + "&" + body)
-token 来自 cookie `_m_h5_tk` 的下划线前半段
-首次请求不带 token → 返回 TOKEN_EMPTY 并下发 cookie → 再请求一次即可
-```
-
-流程：
-
-1. 直连 `h5api.m.goofish.com/h5/mtop.taobao.idle.awesome.detail/1.0/`
-2. 被风控则切浏览器：真 Chromium 打开 `h5.m.goofish.com/item?id=<id>`，监听页面自己发出的详情响应
-3. 页面没发请求时，用页面算好的 `isg/tfstk` 指纹在浏览器上下文里补发，**先试 `34839810`（PC），再试 `12574478`（H5）**
-4. 都失败则抛出带原因的错误，写进 `jobs.error`
-
-实测结论（2026-11-23）：家宽两条通道都通，机房 IP 两条 appKey 全部 `RGV587_ERROR`，`_m_h5_tk` 都发不下来。**这不是代码问题**，出口 IP 信誉问题。解决方案是配置 `MONITOR_XIANYU_PROXY`。
+Python 采集器用 Playwright 打开 `www.goofish.com/item?id=<id>`，读取页面发起的闲鱼商品详情响应。它按响应中的商品 ID 核对归属，从 `data.itemDO.wantCnt` 读取明确的整数想要数（包括零和纯数字字符串）。遇到访问限制、字段缺失或近似计数，本次采样记录错误。立即采样、整点任务和 `python -m monitor.xianyu_pool` 使用同一个采集器。用户可用 `--login` 在本机专用浏览器内登录，后续本机采样使用该浏览器的数据目录。
 
 ### 7.5 自定义数据源（外部 endpoint）
 

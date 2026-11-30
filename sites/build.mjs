@@ -15,4 +15,5 @@ await cp('.openai/hosting.json', 'dist/.openai/hosting.json');
 await cp('drizzle', 'dist/drizzle', {recursive:true});
 const code = await readFile('worker/index.js', 'utf8');
 const auth = await readFile('worker/auth.js', 'utf8');
-await writeFile('dist/server/index.js', 'const assets=' + JSON.stringify(assets) + ';\n' + auth + '\n' + code);
+const xianyu = await readFile('worker/xianyu.js', 'utf8');
+await writeFile('dist/server/index.js', 'const assets=' + JSON.stringify(assets) + ';\n' + auth + '\n' + xianyu + '\n' + code);

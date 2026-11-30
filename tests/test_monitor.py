@@ -1,10 +1,12 @@
 import io
+import sqlite3
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from monitor import platforms, storage, worker, xhs_product, xhs_public, xianyu_product, xianyu_shop
 from monitor.models import Reading
@@ -133,6 +135,94 @@ class MonitorTest(unittest.TestCase):
         Reading.model_validate(result)
         with self.assertRaises(ValueError):
             xianyu_product.parse_detail(payload, "999999")
+        item = payload["data"]["itemDO"]
+        item["wantCnt"] = "0"
+        self.assertEqual(xianyu_product.parse_detail(payload, "123456")["want_count"], 0)
+        item["wantCntUnit"] = "万"
+        self.assertNotIn("want_count", xianyu_product.parse_detail(payload, "123456"))
+        item.update(wantCnt=802, wantCntUnit="人想要", browseCnt=4380)
+        self.assertEqual(xianyu_product.parse_detail(payload, "123456")["want_count"], 802)
+
+    def test_xianyu_pool_reads_only_enabled_products_and_keeps_explicit_zero(self):
+        from monitor import xianyu_pool
+
+        wanted = self.target("xianyu", "12345")
+        missing = self.target("xianyu", "12346")
+        disabled = self.target("xianyu", "12347")
+        self.target("xiaohongshu", "a" * 24)
+        with storage.database() as db:
+            db.execute("UPDATE targets SET enabled=0 WHERE id=?", (disabled["id"],))
+        read = Mock(side_effect=[{"want_count": 0}, {"listing_state": "delisted"}])
+        output, errors = io.StringIO(), io.StringIO()
+        with (patch.object(xianyu_product, "public_product_reader") as reader,
+              redirect_stdout(output), redirect_stderr(errors)):
+            reader.return_value.__enter__.return_value = read
+            self.assertEqual(xianyu_pool.main([]), 1)
+        self.assertEqual([c.args[0] for c in read.call_args_list],
+                         [wanted["external_id"], missing["external_id"]])
+        self.assertEqual(json.loads(output.getvalue()), [{"url": wanted["url"], "want_count": 0}])
+        self.assertIn(missing["external_id"], errors.getvalue())
+
+    def test_xianyu_pool_login_uses_one_explicit_product(self):
+        from monitor import xianyu_pool
+
+        url = "https://www.goofish.com/item?id=942990450126"
+        output, errors = io.StringIO(), io.StringIO()
+        with (patch.object(xianyu_product, "public_product_reader") as reader,
+              redirect_stdout(output), redirect_stderr(errors)):
+            read = reader.return_value.__enter__.return_value
+            read.return_value = {"want_count": 802}
+            self.assertEqual(xianyu_pool.main(["--login", url]), 0)
+            reader.assert_called_once_with(allow_login=True)
+            read.assert_called_once_with("942990450126")
+        self.assertEqual(json.loads(output.getvalue()), [{"url": url, "want_count": 802}])
+
+    def test_xianyu_local_sample_interval_survives_reopening_state(self):
+        profile = Path(self.directory.name) / "browser"
+        with (patch.object(xianyu_product, "LOCAL_PROFILE", profile),
+              patch.object(xianyu_product.time, "time", side_effect=[1000, 1001, 1060]),
+              patch.object(xianyu_product.time, "sleep") as sleep):
+            xianyu_product._wait_for_local_sample(False)
+            xianyu_product._wait_for_local_sample(False)
+        sleep.assert_called_once_with(59)
+
+    def test_xianyu_sites_replays_saved_observation_after_disconnect_and_restart(self):
+        from contextlib import closing
+        from monitor import xianyu_sites
+
+        db_path = Path(self.directory.name) / "outbox.sqlite3"
+        endpoint = "https://site.test/api/v1/collector/xianyu"
+        result = {"id": 1, "lease": "a" * 32, "action": "complete", "want_count": 802,
+                  "observed_at_ms": 1795737600000}
+        with closing(sqlite3.connect(db_path)) as db:
+            db.execute("CREATE TABLE pending_readings (id INTEGER PRIMARY KEY, endpoint TEXT, payload TEXT NOT NULL)")
+            xianyu_sites.save_result(db, endpoint, result)
+            with patch.object(xianyu_sites, "sites_call", side_effect=OSError("offline")):
+                with self.assertRaises(OSError):
+                    xianyu_sites.send_saved_result(db, endpoint, {})
+
+        with (closing(sqlite3.connect(db_path)) as db,
+              patch.object(xianyu_sites, "sites_call", return_value={"state": "success"}) as call,
+              patch.object(xianyu_product, "read_product") as read,
+              redirect_stderr(io.StringIO())):
+            self.assertTrue(xianyu_sites.send_saved_result(db, endpoint, {}))
+            self.assertFalse(xianyu_sites.send_saved_result(db, endpoint, {}))
+            call.assert_called_once_with(endpoint, {}, result)
+            read.assert_not_called()
+
+    def test_xianyu_local_sample_pauses_until_reopened_for_login(self):
+        profile = Path(self.directory.name) / "browser"
+        pause = xianyu_product.XianyuSamplingPaused
+        with (patch.object(xianyu_product, "LOCAL_PROFILE", profile),
+              patch.object(xianyu_product.time, "time", side_effect=[1000, 1060]),
+              patch.object(xianyu_product, "_read_public_page",
+                           side_effect=[pause("闲鱼商品详情触发访问校验或限流"), {"want_count": 802}]) as read):
+            for _ in range(2):
+                with self.assertRaises(pause):
+                    xianyu_product._read_local_page(None, "942990450126", allow_login=False)
+            self.assertEqual(read.call_count, 1)
+            result = xianyu_product._read_local_page(None, "942990450126", allow_login=True)
+            self.assertEqual(result["want_count"], 802)
 
     def test_product_status_distinguishes_explicit_removal_from_access_errors(self):
         item_id = "a" * 24
